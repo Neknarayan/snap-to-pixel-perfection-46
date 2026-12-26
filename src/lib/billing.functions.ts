@@ -31,12 +31,14 @@ export const createCheckoutOrder = createServerFn({ method: "POST" })
     const receipt = `yc_${context.userId.slice(0, 8)}_${Date.now()}`;
 
     let orderId: string;
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 15_000);
     try {
       const response = await fetch("https://api.razorpay.com/v1/orders", {
         method: "POST",
         headers: {
           "content-type": "application/json",
-          authorization: `Basic ${Buffer.from(`${keyId}:${keySecret}`).toString("base64")}`,
+          authorization: `Basic ${btoa(`${keyId}:${keySecret}`)}`,
         },
         body: JSON.stringify({
           amount: plan.amount,
@@ -44,13 +46,17 @@ export const createCheckoutOrder = createServerFn({ method: "POST" })
           receipt,
           notes: { user_id: context.userId, plan: plan.id },
         }),
+        signal: controller.signal,
       });
       if (!response.ok) throw new Error(`razorpay order failed ${response.status}`);
       const order = (await response.json()) as { id: string };
+      if (!order.id) throw new Error("razorpay order response missing id");
       orderId = order.id;
     } catch (error) {
       console.error("razorpay order error", error);
       return { ok: false, error: "We couldn't start the payment. Please try again." };
+    } finally {
+      clearTimeout(timeout);
     }
 
     const { supabaseAdmin } = await import("@/integrations/supabase/client.server");
@@ -63,7 +69,7 @@ export const createCheckoutOrder = createServerFn({ method: "POST" })
       status: "created",
     });
     if (insertError) {
-      console.error("payment record error", insertError);
+      console.error("payment record error", { orderId, userId: context.userId, error: insertError });
       return { ok: false, error: "We couldn't start the payment. Please try again." };
     }
 
@@ -79,12 +85,21 @@ export const createCheckoutOrder = createServerFn({ method: "POST" })
 
 export const getPaymentStatus = createServerFn({ method: "POST" })
   .middleware([requireSupabaseAuth])
-  .inputValidator((data: unknown) => z.object({ orderId: z.string().min(3) }).parse(data))
+  .inputValidator((data: unknown) => z.object({ orderId: z.string().min(3).max(100) }).parse(data))
   .handler(async ({ data, context }) => {
-    const { data: row } = await context.supabase
+    const { data: row, error } = await context.supabase
       .from("payments")
       .select("status, plan")
       .eq("razorpay_order_id", data.orderId)
+      .eq("user_id", context.userId)
       .maybeSingle();
+    if (error) {
+      console.error("payment status lookup failed", {
+        orderId: data.orderId,
+        userId: context.userId,
+        error,
+      });
+      throw new Error("Could not verify payment status right now.");
+    }
     return { status: row?.status ?? "unknown", plan: row?.plan ?? null };
   });

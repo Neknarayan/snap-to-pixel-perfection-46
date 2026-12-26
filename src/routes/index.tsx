@@ -134,7 +134,7 @@ function Home() {
                 size="lg"
                 variant="outline"
                 asChild
-                className="border-white/30 bg-transparent hover:bg-white/10"
+                className="border-white/30 bg-transparent text-inherit hover:bg-white/10 hover:text-white"
               >
                 <a href="#how-it-works">How It Works</a>
               </Button>
@@ -219,7 +219,7 @@ function Home() {
               size="lg"
               variant="outline"
               asChild
-              className="border-white/30 bg-transparent hover:bg-white/10"
+              className="border-white/30 bg-transparent text-inherit hover:bg-white/10 hover:text-white"
             >
               <Link to="/pricing">See pricing</Link>
             </Button>

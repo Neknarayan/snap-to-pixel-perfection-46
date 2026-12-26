@@ -29,21 +29,45 @@ export const Route = createFileRoute("/pricing")({
   component: Pricing,
 });
 
+interface RazorpayInstance {
+  open: () => void;
+  on: (event: string, handler: (response: { error?: { description?: string } }) => void) => void;
+}
+
 declare global {
   interface Window {
-    Razorpay?: new (options: Record<string, unknown>) => { open: () => void };
+    Razorpay?: new (options: Record<string, unknown>) => RazorpayInstance;
   }
 }
 
+const RAZORPAY_SCRIPT_SRC = "https://checkout.razorpay.com/v1/checkout.js";
+let razorpayLoadPromise: Promise<boolean> | null = null;
+
 function loadRazorpay(): Promise<boolean> {
-  return new Promise((resolve) => {
-    if (window.Razorpay) return resolve(true);
-    const script = document.createElement("script");
-    script.src = "https://checkout.razorpay.com/v1/checkout.js";
-    script.onload = () => resolve(true);
-    script.onerror = () => resolve(false);
-    document.body.appendChild(script);
+  if (window.Razorpay) return Promise.resolve(true);
+  if (razorpayLoadPromise) return razorpayLoadPromise;
+
+  razorpayLoadPromise = new Promise((resolve) => {
+    const existing = document.querySelector<HTMLScriptElement>(
+      `script[src="${RAZORPAY_SCRIPT_SRC}"]`,
+    );
+    const script = existing ?? document.createElement("script");
+    if (!existing) {
+      script.src = RAZORPAY_SCRIPT_SRC;
+      script.async = true;
+    }
+    const handleLoad = () => resolve(Boolean(window.Razorpay));
+    const handleError = () => {
+      script.remove();
+      razorpayLoadPromise = null;
+      resolve(false);
+    };
+    script.addEventListener("load", handleLoad, { once: true });
+    script.addEventListener("error", handleError, { once: true });
+    if (!existing) document.body.appendChild(script);
   });
+
+  return razorpayLoadPromise;
 }
 
 function Pricing() {
@@ -52,11 +76,9 @@ function Pricing() {
   const startOrder = useServerFn(createCheckoutOrder);
   const [busy, setBusy] = useState<PlanId | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const [notice, setNotice] = useState<string | null>(null);
 
-  async function buy(plan: PlanId) {
+  async function buy(plan: "pro" | "business") {
     setError(null);
-    setNotice(null);
     if (!user) {
       navigate({ to: "/auth", search: { mode: "signup" } });
       return;
@@ -68,26 +90,32 @@ function Pricing() {
         setError("Connection failed. Please check your internet connection and try again.");
         return;
       }
-      const order = await startOrder({ data: { plan: plan as "pro" | "business" } });
+      const order = await startOrder({ data: { plan } });
       if (!order.ok || !order.orderId || !window.Razorpay) {
         setError(order.error ?? "We couldn't start the payment. Please try again.");
         return;
       }
+      const orderId = order.orderId;
       const checkout = new window.Razorpay({
         key: order.keyId,
         amount: order.amount,
         currency: order.currency,
         name: "YouCut AI",
         description: `${order.planName} plan`,
-        order_id: order.orderId,
+        order_id: orderId,
         prefill: { email: user.email },
         theme: { color: "#12b5a5" },
-        handler: () => {
-          setNotice(
-            "Payment received. Your credits appear in the dashboard as soon as it is verified.",
-          );
-          navigate({ to: "/dashboard" });
+        handler: (response: { razorpay_order_id?: string }) => {
+          navigate({
+            to: "/dashboard",
+            search: { order_id: response?.razorpay_order_id ?? orderId },
+          });
         },
+      });
+      checkout.on("payment.failed", (response) => {
+        setError(
+          response.error?.description ?? "Payment was not completed. No credits were charged.",
+        );
       });
       checkout.open();
     } catch (err) {
@@ -148,7 +176,7 @@ function Pricing() {
                 ) : (
                   <Button
                     className="w-full"
-                    onClick={() => buy(plan.id)}
+                    onClick={() => buy(plan.id as "pro" | "business")}
                     disabled={busy === plan.id}
                   >
                     {busy === plan.id ? (
@@ -163,8 +191,11 @@ function Pricing() {
           ))}
         </div>
 
-        {error ? <p className="mt-6 text-center text-sm text-destructive">{error}</p> : null}
-        {notice ? <p className="mt-6 text-center text-sm text-primary">{notice}</p> : null}
+        {error ? (
+          <p role="alert" className="mt-6 text-center text-sm text-destructive">
+            {error}
+          </p>
+        ) : null}
 
         <p className="mt-10 text-center text-sm text-muted-foreground">
           Payments are processed securely by Razorpay. Credits are added once the payment is

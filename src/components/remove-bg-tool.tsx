@@ -1,4 +1,4 @@
-import { useCallback, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { Link } from "@tanstack/react-router";
 import { useServerFn } from "@tanstack/react-start";
 import { useQueryClient } from "@tanstack/react-query";
@@ -37,41 +37,60 @@ export function RemoveBgTool() {
   const runRemoval = useServerFn(removeBackground);
   const queryClient = useQueryClient();
   const inputRef = useRef<HTMLInputElement>(null);
+  const previewUrlRef = useRef<string | null>(null);
 
   const [stage, setStage] = useState<Stage>("idle");
   const [picked, setPicked] = useState<Picked | null>(null);
   const [result, setResult] = useState<string | null>(null);
+  const [creditsLeft, setCreditsLeft] = useState<number | null>(null);
+  const [downloading, setDownloading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [dragging, setDragging] = useState(false);
 
+  useEffect(() => {
+    previewUrlRef.current = picked?.previewUrl ?? null;
+  }, [picked]);
+
+  useEffect(() => {
+    return () => {
+      if (previewUrlRef.current) URL.revokeObjectURL(previewUrlRef.current);
+    };
+  }, []);
+
   const reset = useCallback(() => {
-    if (picked) URL.revokeObjectURL(picked.previewUrl);
+    if (previewUrlRef.current) URL.revokeObjectURL(previewUrlRef.current);
+    previewUrlRef.current = null;
     setPicked(null);
     setResult(null);
+    setCreditsLeft(null);
     setError(null);
     setStage("idle");
     if (inputRef.current) inputRef.current.value = "";
-  }, [picked]);
+  }, []);
 
-  const choose = useCallback(
-    (file: File | undefined | null) => {
-      if (!file) return;
-      setError(null);
-      if (!ACCEPTED_TYPES.includes(file.type)) {
-        setError("Please upload a JPG, JPEG, PNG, or WEBP image.");
-        return;
-      }
-      if (file.size > MAX_FILE_BYTES) {
-        setError("This image is too large. Please upload a smaller image.");
-        return;
-      }
-      if (picked) URL.revokeObjectURL(picked.previewUrl);
-      setPicked({ file, previewUrl: URL.createObjectURL(file) });
-      setResult(null);
-      setStage("selected");
-    },
-    [picked],
-  );
+  const choose = useCallback((file: File | undefined | null) => {
+    if (!file) return;
+    setError(null);
+    if (!ACCEPTED_TYPES.includes(file.type)) {
+      setError("Please upload a JPG, JPEG, PNG, or WEBP image.");
+      return;
+    }
+    if (file.size === 0) {
+      setError("This file appears to be empty. Please choose another image.");
+      return;
+    }
+    if (file.size > MAX_FILE_BYTES) {
+      setError("This image is too large. Please upload a smaller image.");
+      return;
+    }
+    if (previewUrlRef.current) URL.revokeObjectURL(previewUrlRef.current);
+    const previewUrl = URL.createObjectURL(file);
+    previewUrlRef.current = previewUrl;
+    setPicked({ file, previewUrl });
+    setResult(null);
+    setCreditsLeft(null);
+    setStage("selected");
+  }, []);
 
   async function process() {
     if (!picked || stage === "processing") return;
@@ -88,6 +107,7 @@ export function RemoveBgTool() {
         return;
       }
       setResult(response.resultUrl);
+      setCreditsLeft(typeof response.creditsLeft === "number" ? response.creditsLeft : null);
       setStage("done");
       void queryClient.invalidateQueries({ queryKey: ["profile"] });
       void queryClient.invalidateQueries({ queryKey: ["jobs"] });
@@ -99,18 +119,35 @@ export function RemoveBgTool() {
   }
 
   async function download() {
-    if (!result) return;
-    const link = document.createElement("a");
-    if (result.startsWith("data:")) {
-      link.href = result;
-    } else {
-      const blob = await fetch(result).then((r) => r.blob());
-      link.href = URL.createObjectURL(blob);
+    if (!result || downloading) return;
+    setDownloading(true);
+    setError(null);
+    let objectUrl: string | null = null;
+    try {
+      const link = document.createElement("a");
+      if (result.startsWith("data:")) {
+        link.href = result;
+      } else {
+        const response = await fetch(result);
+        if (!response.ok) throw new Error(`download failed ${response.status}`);
+        const blob = await response.blob();
+        objectUrl = URL.createObjectURL(blob);
+        link.href = objectUrl;
+      }
+      link.download = `youcut-${(picked?.file.name ?? "image").replace(/\.[^.]+$/, "")}.png`;
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+    } catch (err) {
+      console.error(err);
+      setError("We couldn't download the PNG right now. Please try again.");
+    } finally {
+      setDownloading(false);
+      if (objectUrl) {
+        const urlToRevoke = objectUrl;
+        setTimeout(() => URL.revokeObjectURL(urlToRevoke), 1000);
+      }
     }
-    link.download = `youcut-${(picked?.file.name ?? "image").replace(/\.[^.]+$/, "")}.png`;
-    document.body.appendChild(link);
-    link.click();
-    link.remove();
   }
 
   return (
@@ -121,7 +158,10 @@ export function RemoveBgTool() {
           tabIndex={0}
           onClick={() => inputRef.current?.click()}
           onKeyDown={(e) => {
-            if (e.key === "Enter" || e.key === " ") inputRef.current?.click();
+            if (e.key === "Enter" || e.key === " ") {
+              e.preventDefault();
+              inputRef.current?.click();
+            }
           }}
           onDragOver={(e) => {
             e.preventDefault();
@@ -194,7 +234,8 @@ export function RemoveBgTool() {
             <div className="min-w-0">
               <p className="truncate text-sm font-medium">{picked.file.name}</p>
               <p className="text-xs text-muted-foreground">
-                {formatSize(picked.file.size)} · {picked.file.type.replace("image/", "").toUpperCase()}
+                {formatSize(picked.file.size)} ·{" "}
+                {picked.file.type.replace("image/", "").toUpperCase()}
               </p>
             </div>
             <Button
@@ -210,12 +251,25 @@ export function RemoveBgTool() {
 
           {stage === "done" ? (
             <div className="space-y-4">
-              <p className="flex items-center gap-2 text-sm font-semibold text-primary">
+              <p
+                role="status"
+                className="flex flex-wrap items-center gap-2 text-sm font-semibold text-primary"
+              >
                 <Sparkles className="size-4" /> Background Removed Successfully
+                {creditsLeft !== null ? (
+                  <span className="font-normal text-muted-foreground">
+                    · {creditsLeft} credit{creditsLeft === 1 ? "" : "s"} remaining
+                  </span>
+                ) : null}
               </p>
               <div className="flex flex-col gap-2 sm:flex-row">
-                <Button size="lg" className="gap-2" onClick={download}>
-                  <Download className="size-4" /> Download PNG
+                <Button size="lg" className="gap-2" onClick={download} disabled={downloading}>
+                  {downloading ? (
+                    <Loader2 className="size-4 animate-spin" />
+                  ) : (
+                    <Download className="size-4" />
+                  )}
+                  Download PNG
                 </Button>
                 <Button size="lg" variant="outline" className="gap-2" onClick={reset}>
                   <RefreshCcw className="size-4" /> Remove Another Image
@@ -255,7 +309,10 @@ export function RemoveBgTool() {
       )}
 
       {error ? (
-        <p className="mt-4 flex items-start gap-2 rounded-lg bg-destructive/10 px-3 py-2 text-sm text-destructive">
+        <p
+          role="alert"
+          className="mt-4 flex items-start gap-2 rounded-lg bg-destructive/10 px-3 py-2 text-sm text-destructive"
+        >
           <AlertCircle className="mt-0.5 size-4 shrink-0" />
           <span>{error}</span>
         </p>
